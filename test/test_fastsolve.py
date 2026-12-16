@@ -134,3 +134,46 @@ def test_solve_ne_handles_dead_column():
 
 def test_blk_is_sane():
     assert isinstance(BLK, int) and BLK >= 16
+
+
+def test_fourier_feedback_derivatives_include_entry_blend():
+    from lite_dyid.common import DyidError
+    from lite_dyid.fastsolve import _fit_position, fourier_basis
+
+    t = np.arange(0, 120, 0.02)
+    prior = dict(frequency_hz=0.035, ramp_sec=25)
+    wave = 2 * np.pi * prior['frequency_hz']
+    x = np.minimum(t / 25, 1)
+    s = x*x*(3 - 2*x)
+    ds = 6*x*(1 - x) / 25
+    dds = 6*(1 - 2*x) / 25**2 * (t < 25)
+    f = 0.1 + np.sin(wave*t)
+    cmd = (s*f)[:, None]
+    q = 0.05 + 0.8*cmd
+    q[::100] += 0.3
+    fit = _fit_position(t, cmd, q, prior)
+    _, v, a = fourier_basis(t, **prior)
+    deriv = wave*np.cos(wave*t)
+    np.testing.assert_allclose((v @ fit)[:, 0], 0.8*(ds*f + s*deriv), atol=1e-5)
+    expected = 0.8*(dds*f + 2*ds*deriv - s*wave**2*np.sin(wave*t))
+    np.testing.assert_allclose((a @ fit)[:, 0], expected, atol=1e-5)
+    with pytest.raises(DyidError):
+        _fit_position(t, cmd, q, dict(frequency_hz=0.011, ramp_sec=60))
+
+
+def test_rotated_pair_constrains_only_rigid_body_parameters():
+    from lite_dyid.symmetric import _moment_map, _static_fit
+
+    reflection = np.array([[-0.8, 0.6, 0], [0.6, 0.8, 0], [0, 0, 1]])
+    mirrors = [(0, 1, reflection)]
+    # 两臂观测不同，回归结果需服从局部坐标镜像约束。
+    blocks = np.eye(8).reshape(1, 8, 8)
+    tau = np.array([[1., 0.02, 0.04, 0.08, 1.2, 0.01, -0.03, 0.04]])
+    high = np.full((2, 3), 0.1)
+    left, right = _static_fit(blocks, tau, -high, high, mirrors)
+    assert left[0] == pytest.approx(right[0])
+    np.testing.assert_allclose(reflection @ left[1:], right[1:], atol=1e-12)
+    moments = _moment_map(mirrors)
+    assert moments.shape == (6, 2)
+    u, v = (moments @ [0.01, 0.03]).reshape(2, 3)
+    np.testing.assert_allclose(reflection @ np.diag(u) @ reflection.T, np.diag(v), atol=1e-12)

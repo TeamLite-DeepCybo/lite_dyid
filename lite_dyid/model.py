@@ -23,7 +23,6 @@ from __future__ import annotations
 import itertools
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -101,11 +100,7 @@ class RobotModel:
     def __init__(self, urdf_text: str, package_dirs_: Optional[Sequence[str]] = None):
         self.urdf_text = urdf_text
         self.pkg_dirs = list(package_dirs_) if package_dirs_ else package_dirs()
-        tmp = Path("/tmp") / "lite_dyid_model.urdf"
-        tmp.write_text(urdf_text, encoding="utf-8")
-        self.urdf_path = str(tmp)
-
-        self.model = pin.buildModelFromUrdf(self.urdf_path)
+        self.model = pin.buildModelFromXML(urdf_text)
         self.limits = _parse_limits(urdf_text)
         self.nominal = _parse_inertials(urdf_text)
 
@@ -249,11 +244,31 @@ class RobotModel:
     def arm_regressor(self, q: np.ndarray) -> np.ndarray:
         return self.gravity_regressor(q)[self.arm_v, :]
 
+    def inverse_dynamics_evaluator(self, params):
+        """从 schema 2 恢复与 MC 相同的刚体参数，输入为 14 个臂关节。"""
+        model = self.model.copy()
+        if params["links"] != self.link_names or params["joints"] != ARM_JOINTS:
+            raise DyidError("参数与 URDF 的连杆或关节顺序不一致")
+        gravity = np.asarray(params["gravity"]["params"]).reshape(-1, 4)
+        inertia = np.asarray(params["inertia"]["raw_fit"]["pi_I"]).reshape(-1, 6)
+        damping = np.asarray(params["friction"]["c2"])
+        for k, jid in enumerate(self.link_joints):
+            dynamic = np.r_[gravity[k].sum(), gravity[k, 1:], inertia[k]]
+            model.inertias[jid] = pin.Inertia.FromDynamicParameters(dynamic)
+        data = model.createData()
+
+        def evaluate(q, v, a):
+            torque = pin.rnea(model, data, self.q_from_list(q), self.q_from_list(v),
+                              self.q_from_list(a))
+            return torque[self.arm_v] + damping * v
+
+        return evaluate
+
     # -- 碰撞 -------------------------------------------------------------
 
     def _setup_collisions(self) -> None:
-        self.geom = pin.buildGeomFromUrdf(
-            self.model, self.urdf_path, pin.GeometryType.COLLISION, self.pkg_dirs
+        self.geom = pin.buildGeomFromUrdfString(
+            self.model, self.urdf_text, pin.GeometryType.COLLISION, package_dirs=self.pkg_dirs
         )
         parents = list(self.model.parents)
         n = 0

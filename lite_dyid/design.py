@@ -3,10 +3,10 @@
 
 """交付轨迹的生成与离线校核。
 
-默认配置只保留一条双臂同步训练轨迹：
+默认混合训练轨迹：
 
-* 左右臂同时运动，运动时间 300 s；
-* 每个关节覆盖 URDF 有效区间的 80%；
+* 双臂同步 300 s，左右单臂各 200 s；
+* 双臂段每个关节覆盖 URDF 有效区间的 80%；
 * 1～4 次谐波幅度依次减小，低频负责大范围构型覆盖，高频只补充动态信息；
 * 肩/肘峰值速度不超过 0.2 rad/s，腕部不超过 0.4 rad/s；
 * 运行前用现场 URDF 再做限位、速度、覆盖率与 mesh 碰撞检查。
@@ -33,6 +33,7 @@ from .trajectory import FourierTrajectory, load_specs
 
 
 TRAJECTORY_NAME = "dyid_train_bimanual"
+MIXED_TRAINING = [TRAJECTORY_NAME, "dyid_train_left", "dyid_train_right"]
 DURATION_SEC = 300.0
 RAMP_SEC = 60.0
 BASE_FREQUENCY_HZ = 0.011
@@ -63,7 +64,7 @@ def _delivery_trajectory() -> dict:
     lo, hi = limits_array()
     half_travel = 0.5 * MIN_COVERAGE * (hi - lo)
     # 右臂使用同一相位，并用镜像符号反转 roll/yaw。两个手臂因此在同一 300 s
-    # 窗口里同步采样，原来左右分开的两条训练轨迹不再串行执行。
+    # 窗口里同步采样。
     amplitudes = np.concatenate([
         half_travel[:7],
         half_travel[7:] * np.asarray(MIRROR_SIGN, dtype=float),
@@ -95,8 +96,50 @@ def _delivery_trajectory() -> dict:
     }
 
 
+def _single_arm(side):
+    """复用 0.035 Hz 单臂激励。每臂 20 个候选停点，采集前联合选点。"""
+    active = slice(0, 7) if side == "left" else slice(7, 14)
+    signs = np.ones(7) if side == "left" else np.asarray(MIRROR_SIGN)
+    bias = np.zeros(14)
+    amplitudes = np.zeros(14)
+    phases = np.zeros((14, 4))
+    bias[active] = signs * [0, 0.34, 0, -0.28, 0, 0, 0]
+    amplitudes[active] = signs * [0.32, 0.33, 0.32, 0.28, 0.28, 0.24, 0.24]
+    phases[active] = [
+        [2.256829, 1.477684, 4.285017, 0.688517],
+        [4.852045, 2.411294, 1.708671, 0.511231],
+        [0.569563, 2.937930, 1.141444, 1.124614],
+        [5.145228, 0.614653, 3.964896, 5.483941],
+        [2.050452, 2.538516, 4.408107, 6.183338],
+        [0.857624, 5.056643, 1.931633, 3.079817],
+        [1.800557, 3.436229, 3.146184, 2.259074],
+    ]
+    return dict(name=f"dyid_train_{side}", role="train", duration_sec=200., ramp_sec=25.,
+                frequency_hz=0.035, center_mode="entry_bias", peak_normalize=False,
+                min_coverage=0., min_peak_speed=0., bias=bias.tolist(),
+                amplitudes=amplitudes.tolist(), phases=phases.tolist(),
+                harmonic_weights=[1., 0.62, 0.42, 0.27], static_insert_count=20,
+                static_period_sec=10., static_hold_sec=6., static_settle_sec=3.)
+
+
+def static_schedule(model, trajectories):
+    """在起始姿态上预估训练构型，只在原轨迹上增加停留。"""
+    from .symmetric import select_poses
+    candidates = [(traj, t) for traj in trajectories for t in traj.spec.joint_static_times()
+                  if t <= traj.duration]
+    poses = [traj.evaluate(t)[0] for traj, t in candidates]
+    motions = [np.array([traj.evaluate(t)[0] for t in np.linspace(0, traj.duration, 256)])
+               for traj in trajectories]
+    selected = select_poses(model, poses, motions)
+    schedule = {traj.spec.name: [] for traj in trajectories}
+    for i in sorted(selected):
+        traj, t = candidates[i]
+        schedule[traj.spec.name].append(t)
+    return schedule
+
+
 def build_specs() -> dict:
-    """返回唯一的交付轨迹配置，结果固定且可复现。"""
+    """返回混合训练配置，结果固定且可复现。"""
     return {
         "defaults": {
             "normalization": "l1",
@@ -108,12 +151,12 @@ def build_specs() -> dict:
             "min_coverage": MIN_COVERAGE,
             "min_peak_speed": MIN_PEAK_SPEED,
         },
-        "trajectories": [_delivery_trajectory()],
+        "trajectories": [_delivery_trajectory(), _single_arm("left"), _single_arm("right")],
     }
 
 
 def build_large_specs(collide=None) -> dict:
-    """兼容旧调用名；大幅双臂轨迹现在就是唯一交付档。"""
+    """兼容旧调用名，检查大幅双臂段。"""
     payload = build_specs()
     if collide is not None:
         spec = _spec_from_payload(payload)
@@ -179,9 +222,13 @@ def cmd_check(args) -> int:
     caps = np.asarray(velocity_caps(), dtype=float)
     all_ok = True
 
-    for spec in specs.values():
-        traj = FourierTrajectory(spec, pose, model.limit_array(),
-                                 speed_cap=float(args.speed_cap), v_cap=caps)
+    trajectories = [FourierTrajectory(spec, pose, model.limit_array(),
+                                      speed_cap=float(args.speed_cap), v_cap=caps)
+                    for spec in specs.values()]
+    if list(specs) == MIXED_TRAINING:
+        print("静态采样时刻 (s)", static_schedule(model, trajectories))
+    for traj in trajectories:
+        spec = traj.spec
         check = traj.check(samples=int(args.samples))
         print(f"\n===== {spec.name} ({spec.role}) =====")
         print(f"运动 {traj.duration:.0f}s，基频 {spec.frequency_hz:.4f}Hz，"
@@ -213,7 +260,7 @@ def cmd_check(args) -> int:
             all_ok = False
             print("  FAIL: " + "；".join(check.problems))
         else:
-            print("  PASS: 80% 覆盖、速度上下限、关节限位和 mesh 碰撞检查全部通过")
+            print("  PASS: 行程覆盖、速度上下限、关节限位和 mesh 碰撞检查全部通过")
 
     return 0 if all_ok else 1
 
@@ -222,7 +269,7 @@ def cmd_generate(args) -> int:
     out = Path(args.generate).expanduser()
     payload = build_specs()
     header = (
-        "# lite_dyid 交付轨迹：双臂同步、300 s、逐关节至少 80% 行程\n"
+        "# lite_dyid 交付轨迹：双臂同步 300 s、左右单臂各 200 s\n"
         "# 低频大幅、高频小幅；默认配置即正式大幅采集版本。\n"
         "# 生成：dyid_design --generate <path>\n"
         "# 校核：dyid_design --check --urdf <expanded.urdf>\n"

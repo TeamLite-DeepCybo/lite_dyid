@@ -1,15 +1,7 @@
 # Copyright (c) 2026
 # Licensed under the Apache License, Version 2.0
 
-"""第三条（验证）轨迹：把辨识出的重力+摩擦代进去，算残差、出统计与可视化。
-
-残差定义
-========
-    resid(t) = τ_实测(t) − [ τ_grav(q(t)) + c1(sign v) + c2·v ]
-
-残差里如果出现明显的**惯性特征**（与 v̇ 同相），说明准静态假设在本轨迹上
-不成立 —— 图里能直接看出来，而不是被一个总数掩盖。
-"""
+"""用与训练一致的观测方法和动力学模型计算验证轨迹力矩残差。"""
 
 from __future__ import annotations
 
@@ -40,8 +32,18 @@ def validate_run(run_dir: Path, model, *, params_path: Path, dynamics_csv: Path,
     看起来"模型很差"，其实只是带宽不一致。``lpf_hz=0`` 复现未滤波的口径。
     """
     params = load_params(params_path)
-    pi_I = np.asarray(params.get("inertia", {}).get("pi_I", []), dtype=float)
-    pi_ID = np.asarray(params.get("inertia", {}).get("pi_ID", []), dtype=float)
+    if params.get("meta", {}).get("accel") == "fourier":
+        from .symmetric import observations
+        evaluate = model.inverse_dynamics_evaluator(params)
+        records = list(observations(run_dir, dynamics_csv, lpf_hz))
+        t, tau = [np.concatenate([r[key] for r in records]) for key in ("t", "tau")]
+        pred = np.vstack([evaluate(q, v, a) for r in records
+                          for q, v, a in zip(r["q"], r["v"], r["a"])])
+        return _finish(run_dir, out_dir, t, tau, pred, tau - pred, dynamics_csv)
+    inertia = params.get("inertia", {})
+    raw = inertia.get("raw_fit", inertia)
+    pi_I = np.asarray(raw.get("pi_I", []), dtype=float)
+    pi_ID = np.asarray(raw.get("pi_ID", []), dtype=float)
     c = params["friction"]
     c_B = np.zeros(3 * len(ARM_JOINTS))
     c_B[0::3] = c["c1_pos"]; c_B[1::3] = c["c1_neg"]; c_B[2::3] = c["c2"]

@@ -1,32 +1,9 @@
 # Copyright (c) 2026
 # Licensed under the Apache License, Version 2.0
 
-"""两段式辨识：
+"""默认先辨识对称质量与质心，冻结后拟合对角惯量与独立黏滞系数。
 
-第一段（静力学 CSV → 重力模型）
-================================
-冻结摩擦、只留重力。对每个静止姿态：
-
-    τ_meas = Y(q) · π ,   π = [m_i, (m·c)_i]  （每连杆 4 个参数）
-
-``Y`` 由 :mod:`lite_dyid.model` 用 pinocchio 的"单位惯性基"构造。
-解出 ``π`` 后即得每连杆 **质量 m** 与 **质心 c = (m·c)/m**，随后**冻结**。
-
-不可辨识性
-----------
-纯重力数据只能定出 ``(m, m·c)`` 的某些组合（例如同关节刚接的几节连杆、
-以及某些轴向上的分量）。本实现用**列归一化 + 向 URDF 标称值收缩的岭回归**
-求稳定解，并输出奇异值谱与条件数 —— 让人一眼看出"哪些方向是真数据定的、
-哪些方向是靠先验定的"，而不是报一组看起来精确、其实任意的数字。
-
-第二段（动力学 CSV → 摩擦）
-============================
-认为 ``τ_meas = τ_grav(q) + τ_fric(v)``，摩擦建模为
-
-    τ_fric(v) = c1⁺ (v>0)  /  c1⁻ (v<0)  +  c2 · v
-
-即 **库仑项分速度符号、粘滞项共用一个 c2**。逐关节线性最小二乘（3 个参数）。
-默认模型不引入惯性项；需要惯量张量时显式使用 ``--with-inertia``。
+静态和动态约束见 symmetric.py。保留历史回归接口供旧记录对照。
 """
 
 from __future__ import annotations
@@ -164,8 +141,13 @@ def identify_gravity(
         sol, *_ = np.linalg.lstsq(aug, rhs, rcond=None)
     else:
         raise DyidError(f"未知 method={method}（bounded / ridge）")
-    params = sol / scale
+    return gravity_result(model, A, b, sol / scale, prior_source)
 
+
+def gravity_result(model, A, b, params, prior_source):
+    """按回归矩阵原始列计算残差，条件数取可辨识子空间。"""
+    scale = np.linalg.norm(A, axis=0)
+    As = A / np.where(scale < 1e-12, 1.0, scale)
     joints = model_joints(model)
     resid = A @ params - b
     resid_j = resid.reshape(-1, len(joints))
@@ -175,7 +157,7 @@ def identify_gravity(
     sv_raw = np.linalg.svd(As, compute_uv=False)
     tol = sv_raw[0] * max(As.shape) * np.finfo(float).eps
     real_rank = int(np.sum(sv_raw > tol))
-    cond = float(sv_raw[0] / sv_raw[-1]) if sv_raw[-1] > 0 else float("inf")
+    cond = float(sv_raw[0] / sv_raw[real_rank - 1]) if real_rank else float("inf")
 
     # 整体比例自检：若 URDF 的符号/量纲约定不对，这里会明显偏离 1
     pred = A @ params
@@ -349,7 +331,10 @@ def _inertia_section(grav: GravityResult, model_kind: str,
             "com": com_out if m_out is None else com,
             "I": zero_I if not with_inertia else None,   # 有惯性时在下面用 pi_I 填
         }
-    if with_inertia:
+    if with_inertia and "diag" in fit:
+        for name, diag in zip(grav.link_names, fit["diag"]):
+            links[name]["I"] = np.diag(diag).tolist()
+    elif with_inertia:
         pi_I = np.asarray((fit or {}).get("pi_I"), dtype=float)
         # 每个关节 6 个独立分量（对称张量的 6 个自由度），共 6·n_links 个
         nl = len(grav.link_names)
@@ -439,6 +424,13 @@ def save_params(path: Path, grav: GravityResult, fric: FrictionResult,
     legacy_inertia = extra_clean.pop("inertia", None)
     if extra_clean:
         payload.update(extra_clean)
+    if fit is not None and "diag" in fit:
+        payload["meta"].update(accel="fourier", static_indices=fit["selected"],
+                               symmetric_rigid_body=True, friction="viscous")
+        payload["inertia"]["note"] = ("links.I 为质心处对角惯量，raw_fit.pi_I 为连杆原点惯量，"
+                                      "含平行轴项。单个连杆参数非唯一。")
+        legacy_inertia = {"pi_I": fit["pi_I"].tolist(), "rank_I": fit["rank_I"],
+                          "n_train": fit["n_train"]}
     if legacy_inertia:
         payload["inertia"]["raw_fit"] = dict(legacy_inertia)
         # 保留 rank_I 在顶层子键里方便直接读（不覆盖 mode/links）
@@ -458,8 +450,10 @@ def load_params(path: Path) -> dict:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-def predict_torque(model, params: dict, q: np.ndarray, v: np.ndarray) -> np.ndarray:
-    """τ_pred = τ_grav(q) + c1(sign v) + c2·v。"""
+def predict_torque(model, params: dict, q: np.ndarray, v: np.ndarray, a=None) -> np.ndarray:
+    """单帧力矩预测。新模型省略加速度时按匀速计算。"""
+    if params.get("meta", {}).get("accel") == "fourier":
+        return model.inverse_dynamics_evaluator(params)(q, v, a if a is not None else np.zeros_like(v))
     gp = np.asarray(params["gravity"]["params"], dtype=float)
     c1p = np.asarray(params["friction"]["c1_pos"], dtype=float)
     c1n = np.asarray(params["friction"]["c1_neg"], dtype=float)
@@ -473,7 +467,7 @@ def _summary(grav: GravityResult, fric: FrictionResult) -> str:
     lines = ["重力辨识：",
              f"  先验来源: {grav.prior_source}",
              "  奇异值谱（前 12）: " + " ".join(f"{s:.3g}" for s in grav.singular_values[:12]),
-             f"  数值秩 {grav.rank}/{grav.params.size}   条件数 {grav.cond:.3g}",
+             f"  数值秩 {grav.rank}/{grav.params.size}   可辨识子空间条件数 {grav.cond:.3g}",
              f"  整体比例自检 k = {grav.scale_check:.4f}（应≈1；差得远说明符号/量纲约定不对）",
              f"  拟合 RMS = {grav.fit_rms:.4f} N·m"]
     if grav.rank < grav.params.size:
@@ -504,24 +498,48 @@ def _summary(grav: GravityResult, fric: FrictionResult) -> str:
     return "\n".join(lines)
 
 
+def solve_and_save(model, runs, out, *, lpf_hz, workers, ridge, accel, with_inertia):
+    meta = {"runs": [r.name for r in runs], "lpf_hz": lpf_hz}
+    extra = None
+    if accel == "fourier" and with_inertia:
+        from .symmetric import identify_runs
+        grav, fric, fit = identify_runs(model, runs, lpf_hz)
+        print(f"[辨识] {len(fit['selected'])} 个静态点，冻结质量与质心，傅里叶先验 + 对角惯量 + 黏滞阻尼")
+    else:
+        if len(runs) != 1:
+            raise DyidError("--mix-run 需要默认的傅里叶求解器")
+        run = runs[0]
+        accel = "ref" if accel == "fourier" else accel
+        grav, fric, fit, _ = identify_fast(
+            model, model.urdf_text, read_table(run / "statics.csv"), run / "dynamics.csv",
+            lpf_hz=lpf_hz, workers=workers, ridge=ridge, accel=accel, with_inertia=with_inertia)
+        meta.update(ridge=ridge, workers=workers, accel=accel, fast=True)
+        if "pi_I" in fit:
+            extra = {"inertia": {"pi_I": np.asarray(fit["pi_I"]).tolist(), "pi_ID": np.asarray(fit["pi_ID"]).tolist(),
+                                 "rank_I": int(fit["rank_I"]), "n_train": int(fit["n_train"])}}
+    save_params(out, grav, fric, meta=meta, urdf_text=model.urdf_text, fit=fit, extra=extra)
+    return grav, fric, fit
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(prog="dyid_identify",
                                 description="离线重解：静力学+动力学 CSV → 重力/摩擦参数")
     p.add_argument("--run-dir", required=True, help="采集输出目录（含 statics.csv / dynamics.csv）")
+    p.add_argument("--mix-run", action="append", default=[], help="追加训练目录，可重复指定")
     p.add_argument("--urdf", default=None, help="URDF 文件；缺省用 run-dir/robot.urdf")
-    p.add_argument("--ridge", type=float, default=1e-8, help="正则系数（只作用于不可辨识方向）")
+    p.add_argument("--ridge", type=float, default=1e-8, help="旧求解器的正则系数")
     p.add_argument("--lpf", type=float, default=0.2,
                    help="求解前对 cmd/q/v/tau 的零相位低通截止频率 Hz（0=不滤）")
     p.add_argument("--workers", type=int, default=4,
-                   help="并行进程数（1=串行；默认 4）")
-    p.add_argument("--with-inertia", action="store_true",
-                   help="额外辨识惯性项（模型 C/D）。默认只做『静态+摩擦』；"
-                        "实测本工况下惯性项不改善验证残差，见 README")
-    p.add_argument("--accel", default="ref", choices=["ref", "meas"])
+                   help="旧求解器的并行进程数")
+    p.add_argument("--with-inertia", action="store_true", default=True, help="辨识惯量（默认开启）")
+    p.add_argument("--without-inertia", dest="with_inertia", action="store_false",
+                   help="使用旧静态摩擦模型")
+    p.add_argument("--accel", default="fourier", choices=["fourier", "ref", "meas"])
     p.add_argument("--legacy", action="store_true",
                    help="用旧实现（lsq_linear 大矩阵，慢但不并行）做交叉对照")
     p.add_argument("--method", default="bounded", choices=["bounded", "ridge"],
-                   help="bounded=质量非负的带约束最小二乘（默认）；ridge=无约束岭回归")
+                   help="--legacy 的静态求解方法")
     p.add_argument("--no-nominal", action="store_true", help="先验一律用 0（不尝试 URDF 标称）")
     p.add_argument("--out", default=None, help="参数输出路径（默认 run-dir/params.json）")
     args, _unknown = p.parse_known_args(argv)
@@ -531,43 +549,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     urdf_path = Path(args.urdf) if args.urdf else run / "robot.urdf"
     if not urdf_path.is_file():
         raise DyidError(f"找不到 URDF：{urdf_path}（采集时会自动落一份）")
-    model = RobotModel(urdf_path.read_text(encoding="utf-8"))
-    statics = read_table(run / "statics.csv")
-    dynamics = read_table(run / "dynamics.csv")
     urdf_text = urdf_path.read_text(encoding="utf-8")
-    fit = None
-    if args.legacy:
-        grav = identify_gravity(model, statics, method=args.method, ridge=args.ridge,
-                                use_nominal=not args.no_nominal)
-        fric = identify_friction(model, dynamics, grav.params)
-    else:
-        grav, fric, fit, _tr = identify_fast(
-            model, urdf_text, statics, run / "dynamics.csv",
-            lpf_hz=args.lpf, workers=args.workers, ridge=args.ridge, accel=args.accel,
-            with_inertia=args.with_inertia)
-        print(f"\n[辨识] 零相位低通 {args.lpf} Hz；并行 {args.workers} 进程；"
-              f"模型={'静态+摩擦+惯性' if args.with_inertia else '静态+摩擦（默认）'}")
+    model = RobotModel(urdf_text)
     out = Path(args.out) if args.out else run / "params.json"
-    save_params(out, grav, fric,
-                meta={"run_dir": str(run), "ridge": args.ridge,
-                      "lpf_hz": 0.0 if args.legacy else args.lpf,
-                      "workers": 0 if args.legacy else args.workers,
-                      "accel": args.accel, "fast": not args.legacy,
-                      "model": ("static+friction+inertia" if args.with_inertia
-                                else "static+friction")},
-                urdf_text=urdf_text,
-                model_kind=grav.model_kind,
-                fit=fit,
-                extra=None if (fit is None or "pi_I" not in fit) else {
-                    "inertia": {"pi_I": np.asarray(fit["pi_I"]).tolist(),
-                                "pi_ID": np.asarray(fit["pi_ID"]).tolist(),
-                                "rank_I": int(fit["rank_I"]),
-                                "n_train": int(fit["n_train"])}})
+    runs = [run] + [Path(item).expanduser() for item in args.mix_run]
+    if args.legacy:
+        if args.mix_run:
+            p.error("--mix-run 需要默认的傅里叶求解器")
+        grav = identify_gravity(model, read_table(run / "statics.csv"), method=args.method,
+                                ridge=args.ridge, use_nominal=not args.no_nominal)
+        fric = identify_friction(model, read_table(run / "dynamics.csv"), grav.params)
+        save_params(out, grav, fric, meta={"run_dir": run.name, "fast": False}, urdf_text=urdf_text)
+        fit = {}
+    else:
+        grav, fric, fit = solve_and_save(model, runs, out, lpf_hz=args.lpf, workers=args.workers,
+                                         ridge=args.ridge, accel=args.accel,
+                                         with_inertia=args.with_inertia)
     print(_summary(grav, fric))
     print(f"\n参数已写入 {out}")
 
     from . import report
-    report.plot_training(run, model, grav, fric)
+    report.plot_training(out.parent, model, grav, fric, statics_data=fit.get("statics"), run=run)
     return 0
 
 

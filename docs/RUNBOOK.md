@@ -11,7 +11,7 @@
 ① 确认 CAN 干净（没有别的 bringup 在抢同一条总线）
 ② 用户终端启动 CSP 组 bringup：controller:=csp control_mode:=csp source_names:=dyid
 ③ 确认 mode5(CSP_MONITOR)、safety=OK、14 关节都有数
-④ 跑 dyid_collect：它自动做 CSP 状态确认 → 小幅验证 → 双臂 300 s 采集 → 解算
+④ 跑 dyid_collect：它自动做 CSP 状态确认 → 小幅验证 → 三段混合采集 → 解算
 ⑤ 收尾停在 CSP_HOLD；要松开用 §7 的命令
 ```
 
@@ -111,8 +111,8 @@ ros2 run lite_dyid dyid_collect --output-dir /tmp/dyid_runs
 |---|---|---|
 | 预检 | 等 `/joint_states`、抓 URDF、查 `/safety_status`、`ensure_csp_ready()` | 起始姿态打印是否合理；`已进 CSP_HOLD/TRACKING` |
 | 小幅验证 | 逐关节 ±8.6°、0.1 rad/s，出去→停 1.5s→回来 | 14 行是否都 ✓；有 ❌ 会**立即中止** |
-| 采集 | 左右臂同步运行一条 300 s 轨迹；14 关节各覆盖至少 80%；15×6 s 静止 | `静止 k/15`；`σ_pos_max` 应在 0.0x° 量级 |
-| 解算 | 重力 → 冻结 → 摩擦；打印残差表 | 重力拟合 RMS、`k`（应≈1） |
+| 采集 | 双臂 300 s + 两段单臂各 200 s，30×6 s 静止 | 检查各段静态点数和`σ_pos_max` 应在 0.0x° 量级 |
+| 解算 | 重力 → 冻结 → 对角惯量和黏滞系数 | 重力拟合 RMS、`k`（应≈1） |
 
 第一次先按 §3.1 只跑小幅通路检查；大幅默认轨迹留给正式采集。
 
@@ -145,14 +145,12 @@ ros2 run lite_dyid dyid_design --check \
 
 ```bash
 ros2 run lite_dyid dyid_identify --run-dir <采集目录>              # 重解参数 + 训练集图
-ros2 run lite_dyid dyid_identify --run-dir <采集目录> --method ridge --ridge 1e-9
+ros2 run lite_dyid dyid_identify --run-dir <双臂目录> --mix-run <单臂目录>
 ros2 run lite_dyid dyid_identify --run-dir <采集目录> --legacy      # 旧实现（交叉对照）
 ros2 run lite_dyid dyid_validate --run-dir <采集目录>              # 重出验证残差与图
 
-# 求解前会先按 LPF 低通（默认 0.2 Hz），并可用多进程：
-ros2 run lite_dyid dyid_identify --run-dir <采集目录> --lpf 0.2 --workers 16
-ros2 run lite_dyid dyid_validate --run-dir <采集目录> --lpf 0.2 --workers 16
-# ⚠️ 验证的 --lpf 必须与辨识一致，否则残差虚高（0.116 → 0.507 N·m）
+# 训练和验证使用相同的低通截止频率，默认 0.2 Hz
+ros2 run lite_dyid dyid_validate --run-dir <验证目录> --params <训练目录>/params.json --lpf 0.2
 ```
 
 `dyid_identify` 只读 CSV，**不碰机器人** —— 想换判据/换正则不用重新采数。
@@ -170,9 +168,9 @@ run_YYYYmmdd_HHMMSS/
 ├── small_check.csv            小幅验证逐关节结果
 ├── statics.csv                静力学（**平均后**）：每个静止段一行
 ├── statics_raw_<traj>.csv     静止段原始样本（排查用）
-├── dynamics.csv               双臂同步训练轨迹的运动段原始样本
+├── dynamics.csv               全部训练轨迹的运动段原始样本
 ├── dynamics_<traj>.csv        分轨迹版本
-├── params.json                辨识结果（重力参数 + 摩擦 + 拟合指标）
+├── params.json                辨识结果（刚体参数 + 黏滞系数 + 拟合指标）
 ├── train_gravity_fit.png      静止样本：实测 vs 计算
 ├── train_friction.png         摩擦参数柱状图
 └── validation/                （答 y 才有）
@@ -201,80 +199,34 @@ run_YYYYmmdd_HHMMSS/
 
 ### 5.1 第一段：静力学 → 重力（质量/质心）
 
-静止时 `τ_meas = Y(q)·π`，其中 `π = [m_i, (m·c)_i]` 每连杆 4 个参数，
-`Y` 由 pinocchio 用"单位惯性基"构造（见 `lite_dyid/model.py` 的文档）。
+静止时 `τ_meas = Y(q)·π`，每个连杆的物理参数为质量和三个一阶矩。
+默认保留双臂 15 点，并按训练轨迹上重力预测方差的下降量补选 15 点。
+各连杆在 URDF 几何包围盒的角点分配正质量，左右局部坐标通过零位姿态镜像，
+夹爪交换两指。双臂原始数据各用一次。重力回归矩阵通常只有 28 个独立组合，
+逐连杆参数受几何约束和正则影响。
 
-求解器默认 `method=bounded`：**质量 ≥ 0** 的带约束最小二乘（`scipy.optimize.lsq_linear`）。
+### 5.2 第二段的惯量与黏滞系数
 
-**必须理解的限制（本包会明确打印）**：
+固定质量和质心，按每段实测位置拟合带进入段的傅里叶级数。速度和加速度来自解析导数，
+位置和力矩做零相位低通。停车边界两侧各排除 0.6 s，约按 10 Hz 取训练帧。
+单臂运动只使用运动侧的力矩行。质心处对角惯量满足镜像和三角不等式，14 个关节的
+黏滞系数各自非负，正反向共用。`inertia.raw_fit.pi_I` 包含平行轴项。
 
-```
-数值秩 28/72
-```
+### 5.3 离线验证
 
-重力只能定出 **28 个独立组合**（≈每个关节 2 个），而参数有 72 个。也就是说：
+`dyid_validate` 用独立运动的实测力矩减去 `RNEA(q, v, a) + B·v`，输出各关节 RMS、
+绝对误差峰值和分位数。`run_meta.json` 记录各轨迹的实际进入时间、基频与谐波。
+旧版标准记录按轨迹名恢复这些参数，并通过指令波形核对。
 
-- ✅ **重力力矩本身**被数据确定得很好（看 `拟合 RMS`）—— 补偿用它就够；
-- ❌ **逐连杆的质量和质心不是唯一的**。打印出来的 `m_id` / `com_id` 只是
-  "一组满足质量非负、且与数据一致"的解；换一组同样能完美解释数据。
-- ❌ 连"整臂总质量"也**不可辨识**（只有 `Σm·c` 的某些组合可辨识）。
-
-> ⚠️ 本机 URDF 的 `<inertial>` 是**占位值**（整机总质量 0.88 g），
-> 所以脚本不会把它当先验（日志会写 `先验来源: 零（...判为占位值）`）。
-> 如果你以后拿到了真实质量表，填进 URDF 后脚本会自动改用它当先验。
-
-**要真正定出每根连杆的质量/质心**，需要：加速度激励（惯性项）+ 更多姿态，
-即把 `dynamics.csv` 也用于惯性回归 —— 本包按需求只把动力学段当"重力+摩擦"。
-
-### 5.2 第二段：动力学 → 摩擦（重力已冻结）
-
-```
-τ_fric(v) = c1⁺ (v>0) / c1⁻ (v<0) + c2·v
-```
-
-逐关节 3 参数最小二乘。`c2` 共用（不随符号变），`c1` 分速度符号。
-
-默认模型不引入惯性项；需要惯量张量时用 `--with-inertia`。若残差里出现明显与
-`v̇` 同相的分量，应对比带惯性模型。
-
----
-
-## 5.3 怎么读验证图（本机一次真实结果的判读）
-
-`validation/torque_compare.png` 是最有用的一张：蓝=实测、橙=计算（重力+摩擦）。
-
-典型形态（本机实测）：
-
-| 观察 | 含义 |
-|---|---|
-| 低频趋势（几十秒级的起伏）被橙色**跟得很紧** | 重力 + 库仑摩擦建对了 —— 这是模型真正抓住的部分 |
-| 实测上叠着**高频波纹**（周期几秒，对应 4 次谐波），橙色没有 | **未建模的惯性/速度相关项**（M(q)q̈ + C(q,q̇)q̇）。本包按需求把动力学段当"重力+摩擦"，所以这部分一定在残差里 |
-| 少数**尖峰**（肩部 ±1~3 N·m） | 速度过零附近的摩擦符号切换 / 静-动摩擦跳变。模型里的 `c1⁺/c1⁻` 是**阶跃**，而真实摩擦是平滑过渡 |
-| 腕部残差呈**规则周期振荡** | 该关节力矩小、重力贡献弱，模型误差占比就大（相关系数也低，辨识日志会点名） |
-
-**本机一次完整结果（可作基线）**：
-
-```
-全局残差 RMS = 0.229 N·m   max|·| = 2.97 N·m    n = 113456
-逐关节 RMS 0.08 ~ 0.53 N·m（占额定 2.6% ~ 10.6%）
-重力拟合 RMS（训练集）= 0.113 N·m，整体比例自检 k = 1.0000
-```
-
-想进一步压低残差，按性价比排序：
-
-1. **加惯性项**：把 `dynamics.csv` 也用于 `M(q)q̈ + C(q,q̇)q̇` 的回归（需要加速度，用位置二次差分或滤波）；
-2. **摩擦建模加 Stribeck / 黏滞-库仑混合**（`c1` 随 `|v|` 平滑过渡而不是阶跃）；
-3. **降低速度/加速度**（让准静态假设更成立），但会更慢。
-
-
+## 6. 轨迹与求解配置
 
 改 `src/lite_dyid/config/trajectories.yaml`（或先 `dyid_design --generate` 再改）：
 
 | 想改什么 | 改哪里 | 注意 |
 |---|---|---|
 | 振幅更大/更小 | `amplitudes`（rad/关节） | 变大必须重跑 `dyid_design --check` 看限位与碰撞 |
-| 更快/更慢 | `frequency_hz` | 当前基频 0.011 Hz；修改后必须重跑速度与碰撞校核 |
-| 静止段数/时长 | `static_insert_count` / `static_hold_sec` / `static_period_sec` | 当前 15×6 s，额外增加 90 s 墙钟时间 |
+| 更快/更慢 | `frequency_hz` | 双臂 0.011 Hz，单臂 0.035 Hz，修改后必须重跑速度与碰撞校核 |
+| 静止段数/时长 | `static_insert_count` / `static_hold_sec` / `static_period_sec` | 默认 30×6 s，共 180 s |
 | 双臂镜像 | `dyid_design.PHASES_LEFT` 与 `MIRROR_SIGN` | 两臂同时间运动；pitch 保号，roll/yaw 取反 |
 | 前馈 | — | 本包不发前馈力矩（CSP 没有力矩入口） |
 
@@ -285,7 +237,7 @@ run_YYYYmmdd_HHMMSS/
 | `speed_cap` | 轨迹速度上限（同时决定进入段的斜坡时长） |
 | `small_delta_rad` / `small_speed` | 小幅验证的幅度/速度（默认 8.6° / 0.1 rad/s） |
 | `small_tolerance_rad` | 小幅验证的稳态误差上限 |
-| `ridge` | 只作用于不可辨识方向；默认 1e-6（几乎不影响可辨识方向） |
+| `ridge` | 旧求解器的正则系数 |
 | `collision_samples` | 运行期 mesh 碰撞检查的采样点数 |
 
 ---
@@ -334,7 +286,7 @@ ros2 service call /lite_bridge/clear_fault std_srvs/srv/Trigger "{}"
 | 重力 `k` 明显偏离 1 | 符号/量纲约定不对（例如混用了电机端与关节端角度）。**先别信任何残差**，查 `robot.urdf` 是否是采集时的那份 |
 | 图是空的 / 报 `PermissionError: .../matplotlib-lock` | `~/.cache/matplotlib` 不可写。包内已自动回退到临时目录；仍失败就 `export MPLCONFIGDIR=/tmp/mpl` |
 | 图里中文是方框 | 缺 CJK 字体。`sudo apt install fonts-noto-cjk`（包内已尝试常见字体名） |
-| 残差整体偏大且与 `v̇` 同相 | 准静态假设不够：降速降加速度，或把惯性项也纳入回归 |
+| 残差整体偏大且与 `v̇` 同相 | 核对进入段时长、基频、时间戳对齐和惯量回归秩 |
 
 ---
 
@@ -342,9 +294,8 @@ ros2 service call /lite_bridge/clear_fault std_srvs/srv/Trigger "{}"
 
 1. **逐连杆质量/质心不可辨识**（见 §5.1）。输出的是"一组一致解"，用于重力补偿没问题。
 2. **URDF 无真实惯性参数**（占位值），所以没有有意义的先验，也无法用 URDF 交叉验证。
-3. **本包按需求忽略了惯性项**（把动力学段当重力+摩擦）。要辨识惯量需另加回归。
-4. **夹爪不参与辨识**：`mode:=arms` 下夹爪不在链路里，URDF 里它们的关节固定在 0，
-   其质量会被合并进腕部连杆（pinocchio 的固定关节合并）。
+3. 质心处惯量按局部坐标轴取对角，弱激励方向的分量可落在几何边界。
+4. 夹爪以零位参与刚体计算，力矩回归只取 14 个臂关节的观测。
 5. **`left_wrist_pitch`（can0 dev 17）历史上会间歇性静默**（`docs/ROBSTRIDE_issue_report.md`）。
    小幅验证会把它暴露出来；若它偶发 ❌ 而其它关节都 ✓，先查这个电机。
 6. **CSP 无法收到"松劲"**：任何异常下本包都不会自动切 mode5（那会让机械臂自由落体）。

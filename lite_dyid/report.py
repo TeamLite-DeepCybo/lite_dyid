@@ -223,15 +223,18 @@ def plot_tracking_comparison(out_dir: Path,
     return path
 
 
-def plot_training(run_dir: Path, model, grav, fric) -> Path:
+def plot_training(run_dir: Path, model, grav, fric, *, statics_data=None, run=None) -> Path:
     """训练集自检：静止样本 τ_meas vs τ_grav，以及摩擦拟合残差。"""
     from .dataset import joint_matrix, read_table
 
     plt = _plt()
     run_dir = Path(run_dir)
-    statics = read_table(run_dir / "statics.csv")
-    q = joint_matrix(statics, "q")
-    tau = joint_matrix(statics, "tau")
+    if statics_data is None:
+        statics = read_table((run or run_dir) / "statics.csv")
+        q = joint_matrix(statics, "q")
+        tau = joint_matrix(statics, "tau")
+    else:
+        q, tau = statics_data
     pred = np.vstack([model.gravity_torque(model.q_from_list(q[i]), grav.params)
                       for i in range(q.shape[0])])
 

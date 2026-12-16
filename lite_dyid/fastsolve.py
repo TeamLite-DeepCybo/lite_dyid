@@ -50,7 +50,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .common import ARM_JOINTS
+from .common import ARM_JOINTS, DyidError
 from .dataset import read_table
 from .model import RobotModel
 
@@ -65,8 +65,7 @@ NJ = len(ARM_JOINTS)          # 14
 NC = 3                        # 每关节摩擦列数 [1(v>0), 1(v<0), v]
 BLK = 256                     # 每批样本数：把逐样本小矩阵乘攒成一次 BLAS-3
 
-#: 默认滤波截止频率（Hz）。交付轨迹成分最高 0.044 Hz（基频 0.011 × 4 次谐波），
-#: 0.2 Hz 是"能保住运动本身"的最低带宽。
+#: 混合训练轨迹最高谐波 0.14 Hz，默认零相位低通截止频率为 0.2 Hz。
 DEFAULT_LPF_HZ = 0.2
 
 _P: Dict[str, object] = {}
@@ -120,12 +119,51 @@ def _sg_uniform(tu: np.ndarray, Yu: np.ndarray, window_sec: float,
     return savgol_filter(Yu, wl, poly, deriv=deriv, axis=0, delta=dt, mode="interp")
 
 
+def fourier_basis(t, frequency_hz, ramp_sec, harmonic_indices=(1, 2, 3, 4)):
+    """进入段与周期段共用 q = q0 + smoothstep(t)·f(t)，解析求导两次。"""
+    t = np.asarray(t)[:, None]
+    omega = 2 * np.pi * frequency_hz * np.asarray(harmonic_indices)
+    cos, sin = np.cos(t * omega), np.sin(t * omega)
+    zeros = np.zeros_like(t)
+    f = np.c_[np.ones_like(t), cos, sin]
+    df = np.c_[zeros, -omega * sin, omega * cos]
+    ddf = np.c_[zeros, -omega**2 * cos, -omega**2 * sin]
+    if ramp_sec <= 0:
+        return f, df, ddf
+    x = np.clip(t / ramp_sec, 0, 1)
+    s = x**2 * (3 - 2*x)
+    ds = 6*x*(1 - x) / ramp_sec
+    dds = 6*(1 - 2*x) / ramp_sec**2 * (t < ramp_sec)
+    return (np.c_[np.ones_like(t), s*f], np.c_[zeros, ds*f + s*df],
+            np.c_[zeros, dds*f + 2*ds*df + s*ddf])
+
+
+def _fit_position(t, cmd, q, prior):
+    # 指令只用于核对先验，幅度和相位逐关节从原始位置反馈做 Huber 回归。
+    basis = fourier_basis(t, **prior)[0]
+    ref, _, rank, _ = np.linalg.lstsq(basis, cmd, rcond=None)
+    if rank < basis.shape[1] or np.max(np.abs(basis @ ref - cmd)) > 2e-4:
+        raise DyidError("运动指令与傅里叶先验不符，请核对基频、进入时间和谐波")
+    coef = np.linalg.lstsq(basis, q, rcond=None)[0]
+    for j, series in enumerate(q.T):
+        for _ in range(10):
+            error = basis @ coef[:, j] - series
+            scale = max(0.0004, 1.4826 * np.median(np.abs(error)))
+            weighted = basis.T / np.maximum(1, np.abs(error) / (1.345 * scale))
+            updated = np.linalg.solve(weighted @ basis, weighted @ series)
+            change = np.max(np.abs(updated - coef[:, j]))
+            coef[:, j] = updated
+            if change < 1e-8:
+                break
+    return coef
+
+
 def load_motion(path: Path, *, lpf_hz: float = DEFAULT_LPF_HZ, lpf_order: int = 4,
                 guard_sec: float = 0.6, sg_window_sec: float = 3.0,
-                sg_poly: int = 3, workers: int = 1) -> List[dict]:
+                sg_poly: int = 3, workers: int = 1, priors=None) -> List[dict]:
     """读 CSV → 分段 → 插值 → 低通 → SG 求导 → 打保护带。
 
-    返回每段的 dict：``t/q/v/cmd/tau/a_ref/a_meas/keep``。
+    默认返回 ``t/q/v/cmd/tau/a_ref/a_meas/keep``。给定 priors 后 v 和 a 取位置拟合解析导数。
     """
     tbl = read_table(path)
     if tbl.n == 0:
@@ -135,9 +173,16 @@ def load_motion(path: Path, *, lpf_hz: float = DEFAULT_LPF_HZ, lpf_order: int = 
     traj = np.asarray(tbl.traj)
 
     jobs = []
+    coefficients = {}
     for label in np.unique(traj):
         base = np.where(traj == label)[0]
         mb, wb = mt[base], wt[base]
+        if priors is not None:
+            if label not in priors or np.any(np.diff(mb) < 0):
+                raise DyidError(f"{path}: {label} 缺少轨迹先验或运动时间倒退")
+            if not all(np.isfinite(m[base]).all() for m in (mt, wt, *mats)):
+                raise DyidError(f"{path}: {label} 采样含非有限值")
+            coefficients[label] = _fit_position(mb, mats[0][base], mats[1][base], priors[label])
         gap = (np.diff(wb) - np.diff(mb)) > 0.5
         stop_times = mb[np.where(gap)[0]]
         dt = float(np.median(np.diff(mb)))
@@ -159,11 +204,16 @@ def load_motion(path: Path, *, lpf_hz: float = DEFAULT_LPF_HZ, lpf_order: int = 
         qq = Yu[:, NJ:2 * NJ]
         vv = Yu[:, 2 * NJ:3 * NJ]
         tt = Yu[:, 3 * NJ:4 * NJ]
-        vr = _sg_uniform(tu, cmd, sg_window_sec, sg_poly, 1)
-        ar = _sg_uniform(tu, cmd, sg_window_sec, sg_poly, 2)
-        am = _sg_uniform(tu, vv, sg_window_sec, sg_poly, 1)
-        if vr is None or ar is None or am is None:
-            return None
+        if priors is not None:
+            _, first, second = fourier_basis(tu, **priors[label])
+            vv = first @ coefficients[label]
+            ar = second @ coefficients[label]
+        else:
+            vr = _sg_uniform(tu, cmd, sg_window_sec, sg_poly, 1)
+            ar = _sg_uniform(tu, cmd, sg_window_sec, sg_poly, 2)
+            am = _sg_uniform(tu, vv, sg_window_sec, sg_poly, 1)
+            if vr is None or ar is None or am is None:
+                return None
         keep = np.ones(tu.size, dtype=bool)
         for ts in stop_times:
             if tu[0] - guard_sec <= ts <= tu[-1] + guard_sec:
@@ -172,8 +222,13 @@ def load_motion(path: Path, *, lpf_hz: float = DEFAULT_LPF_HZ, lpf_order: int = 
             keep &= (tu - tu[0]) > guard_sec
         if b < msize:
             keep &= (tu[-1] - tu) > guard_sec
-        return {"traj": label, "t": tu, "cmd": cmd, "q": qq, "v": vv, "tau": tt,
-                "v_ref": vr, "a_ref": ar, "a_meas": am, "keep": keep}
+        result = {"traj": label, "t": tu, "cmd": cmd, "q": qq, "v": vv, "tau": tt,
+                  "keep": keep}
+        if priors is not None:
+            result["a"] = ar
+        else:
+            result.update(v_ref=vr, a_ref=ar, a_meas=am)
+        return result
 
     res = fork_map(_one, jobs, workers) if workers > 1 and len(jobs) > 1 \
         else [_one(j) for j in jobs]

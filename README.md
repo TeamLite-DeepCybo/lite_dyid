@@ -1,7 +1,7 @@
 # lite_dyid
 
 Lite 双臂动力学辨识包。它通过 CSP 位置模式执行可复现的傅里叶激励，记录关节
-位置、速度和力矩，再估计重力参数与摩擦参数，输出供 `Lite_move_controller`
+位置、速度和力矩，再估计质量、质心、惯量与黏滞系数，输出供 `Lite_move_controller`
 直接读取的 `params.json`。
 
 ## 原理
@@ -13,17 +13,20 @@ Lite 双臂动力学辨识包。它通过 CSP 位置模式执行可复现的傅�
    ▼
 逐关节小幅通路检查
    ▼
-双臂同步傅里叶轨迹 + 周期静止段
+双臂及单臂傅里叶轨迹 + 30 个静态点
    ▼
-重力回归 → 固定质量/质心 → 摩擦回归 → params.json
+重力回归 → 固定质量/质心 → 对角惯量与黏滞阻尼回归 → params.json
 ```
 
-运动段提供不同位置和速度下的关节力矩样本；静止段降低速度项对重力估计的影响。
-默认模型先利用 Pinocchio 回归每个连杆的质量与一阶矩，再从剩余力矩拟合正反向
-库仑摩擦和速度项。`--with-inertia` 可进一步辨识惯量项。
+默认采集包括 0.011 Hz 双臂段 300 s 和 0.035 Hz 左右单臂段各 200 s。保留双臂段
+每 20 s 一个静态点，从两段单臂轨迹的 40 个候选中补选 15 个，逐步最小化训练轨迹
+上的平均重力预测方差。每个点停 6 s，取最后 3 s 平均。运动和静止合计 880 s，
+另计预检和回位时间。
 
-默认训练轨迹为双臂同步 300 秒傅里叶运动，每 20 秒插入 6 秒静止段。轨迹生成器
-按 URDF 限位、速度与碰撞约束做离线校核；采集与求解产物保存在同一个运行目录中。
+静态阶段按 URDF 零位局部坐标约束两臂质量、质心对称。动态阶段对实测位置做
+带进入段的傅里叶稳健拟合，解析求速度和加速度。用 Pinocchio 回归对称的质心处
+对角惯量及 14 个独立非负黏滞系数。两臂均使用各自的原始观测。预测力矩为
+`RNEA(q, v, a) + B·v`，schema 2 的 `c1_pos`、`c1_neg` 兼容字段均为零。
 
 ## 依赖
 
@@ -92,8 +95,8 @@ ros2 launch lite_dyid dyid.launch.py
 | `--rate-hz` | `200` | 采集与命令频率 |
 | `--speed-cap` | `0.15` | 轨迹速度上限，rad/s |
 | `--lpf` | `0.2` | 求解前零相位低通截止频率，Hz |
-| `--workers` | `4` | 并行求解进程数 |
-| `--with-inertia` | 关闭 | 增加惯量项辨识 |
+| `--accel` | `fourier` | 用实测位置拟合已知基频和进入段。`ref`、`meas` 走历史求解器 |
+| `--with-inertia` | 开启 | `--without-inertia` 可复算历史静态摩擦模型 |
 | `--small-check-only` | 关闭 | 只执行小幅通路检查 |
 
 完整现场步骤见 [docs/RUNBOOK.md](docs/RUNBOOK.md)。
@@ -106,11 +109,11 @@ ros2 launch lite_dyid dyid.launch.py
 run_<时间戳>/
 ├── robot.urdf
 ├── run_meta.json
-├── raw.csv
-├── static.csv
+├── dynamics.csv
+├── statics.csv
 ├── params.json
-├── metrics.json
-└── plots/
+├── train_gravity_fit.png
+└── train_friction.png
 ```
 
 `params.json` 使用 schema 2，包含关节顺序、URDF 标识、连杆动力学参数、摩擦参数、
@@ -134,8 +137,16 @@ colcon build --packages-select lite_move_controller
 
 ## 验证建议
 
-先执行离线残差验证，再执行 MIT A/B 跟踪验证。对同一数据用默认求解器和
-`--legacy` 求解器交叉对照，可以确认矩阵构建与并行求解没有改变数值结果。
+历史数据可用双臂训练目录作主目录，重复指定 `--mix-run` 合并同构型单臂记录。
+静态点不足 30 个时使用全部实测点。选点索引按目录顺序拼接，从 0 开始，写入
+`meta.static_indices`。验证 CSV 单独提供，使用对应记录的 `run_meta.json`。
+
+```bash
+ros2 run lite_dyid dyid_identify --run-dir <双臂> --mix-run <单臂A> --mix-run <单臂B>
+ros2 run lite_dyid dyid_validate --run-dir <验证目录> --params <双臂>/params.json
+```
+
+同一采集目录含独立验证运动时，可执行以下命令。
 
 ```bash
 ros2 run lite_dyid dyid_identify --run-dir <run>

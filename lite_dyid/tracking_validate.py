@@ -237,9 +237,13 @@ def sample_reference(traj: FourierTrajectory, rate_hz: float = RATE_HZ
 
 
 class IdentifiedFeedforward:
-    """最新辨识结果的重力 + 方向相关摩擦前馈。"""
+    """按辨识模型预计算全动力学或历史重力摩擦前馈。"""
 
     def __init__(self, model, params: dict) -> None:
+        self.inverse = None
+        if params.get("meta", {}).get("accel") == "fourier":
+            self.inverse = model.inverse_dynamics_evaluator(params)
+            return
         self.gravity = model.fast_gravity_evaluator(
             np.asarray(params["gravity"]["params"], dtype=float))
         self.c1_pos = np.asarray(params["friction"]["c1_pos"], dtype=float)
@@ -247,15 +251,21 @@ class IdentifiedFeedforward:
         self.c2 = np.asarray(params["friction"]["c2"], dtype=float)
         self.model = model
 
-    def __call__(self, q: np.ndarray, v: np.ndarray) -> np.ndarray:
+    def __call__(self, q: np.ndarray, v: np.ndarray, a=None) -> np.ndarray:
+        if self.inverse is not None:
+            return self.inverse(q, v, a if a is not None else np.zeros_like(v))
         gravity = self.gravity(self.model.q_from_list(q))
         coulomb = np.where(v > 0.0, self.c1_pos, np.where(v < 0.0, self.c1_neg, 0.0))
         return gravity + coulomb + self.c2 * v
 
 
 def precompute_feedforward(predictor: IdentifiedFeedforward,
-                           q: np.ndarray, v: np.ndarray) -> np.ndarray:
-    tau = np.vstack([predictor(qi, vi) for qi, vi in zip(q, v)])
+                           q: np.ndarray, v: np.ndarray, t: np.ndarray) -> np.ndarray:
+    # v 是解析参考速度，按参考时间求导，避开实测差分噪声。
+    a = np.gradient(v, t, axis=0)
+    tau = np.vstack([predictor(qi, vi, ai) for qi, vi, ai in zip(q, v, a)])
+    if not np.isfinite(tau).all():
+        raise DyidError("辨识前馈含非有限值")
     limits = np.asarray([RATED_TORQUE[j] for j in ARM_JOINTS], dtype=float)
     peak = np.max(np.abs(tau), axis=0)
     bad = np.flatnonzero(peak > limits + 1e-9)
@@ -356,7 +366,7 @@ def return_to_entry(client: BridgeClient, entry: np.ndarray,
         hits = model.collisions(dict(zip(ARM_JOINTS, q_return[idx])))
         if hits:
             raise DyidError(f"回起点路径碰撞：{hits[0].first} ↔ {hits[0].second}")
-    tau_return = precompute_feedforward(predictor, q_return, v_return)
+    tau_return = precompute_feedforward(predictor, q_return, v_return, elapsed)
     loop = RateLoop(rate_hz)
     loop.start()
     for i in range(count):
@@ -434,7 +444,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("[预检] 限位、速度、mesh 碰撞检查通过")
 
         predictor = IdentifiedFeedforward(model, params)
-        tau_identified = precompute_feedforward(predictor, q_ref, v_ref)
+        tau_identified = precompute_feedforward(predictor, q_ref, v_ref, t_ref)
         tau_none = np.zeros_like(tau_identified)
         peak = np.max(np.abs(tau_identified), axis=0)
         print(f"[预检] 辨识前馈峰值 {peak.max():.3f}N·m，逐关节均未超过额定力矩")

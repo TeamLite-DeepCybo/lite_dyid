@@ -1,8 +1,8 @@
 # Copyright (c) 2026
 # Licensed under the Apache License, Version 2.0
 
-"""主流程：预检 → 确认 CSP → 小幅运动验证 → 双臂同步 300 s 采集
-→ 自动解算（重力 + 摩擦）。
+"""主流程：预检 → 确认 CSP → 小幅运动验证 → 混合运动采集
+→ 自动解算（重力 + 惯性 + 黏滞阻尼）。
 
 设计取舍
 ========
@@ -47,6 +47,7 @@ from .dataset import (
     statics_header,
     statics_raw_header,
 )
+from .design import MIXED_TRAINING, static_schedule
 from .motion import RateLoop, hold_position, move_joints
 from .trajectory import FourierTrajectory, load_specs
 
@@ -65,8 +66,8 @@ DEFAULTS = {
     "collision_samples": 6001,
     "lpf_hz": 0.2,       # 求解前对 cmd/q/v/tau 做零相位低通（0=不滤）
     "workers": 4,        # 并行进程数（fork+pipe；ROS 节点内如遇异常可设 1）
-    "accel": "ref",      # 惯性回归用的加速度来源（仅 with_inertia 时用到）
-    "with_inertia": False,  # 默认『静态+摩擦』；惯性项作为可选项
+    "accel": "fourier",
+    "with_inertia": True,
 }
 
 
@@ -158,7 +159,7 @@ class Collector:
 
     # -- 单条轨迹 ---------------------------------------------------------
 
-    def collect_trajectory(self, traj: FourierTrajectory, home: np.ndarray) -> dict:
+    def collect_trajectory(self, traj: FourierTrajectory, home: np.ndarray, static_times=None) -> dict:
         spec = traj.spec
         check = traj.check()
         print(f"\n[轨迹 {spec.name}] 时长 {traj.duration:.0f}s  频率 {spec.frequency_hz} Hz  "
@@ -169,7 +170,14 @@ class Collector:
         self._collision_check(traj)
 
         # ⚠️ 用 `<=`：落在轨迹终点的静止段也必须保留。
-        static_times = [t for t in spec.joint_static_times() if t <= traj.duration + 1e-9]
+        if static_times is None:
+            static_times = [t for t in spec.joint_static_times() if t <= traj.duration + 1e-9]
+        meta_path = self.out_dir / "run_meta.json"
+        meta = json.loads(meta_path.read_text())
+        meta.setdefault("fourier", {})[spec.name] = {
+            "frequency_hz": spec.frequency_hz, "ramp_sec": traj.ramp,
+            "harmonic_indices": spec.harmonic_indices.tolist()}
+        meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False))
         n_static = len(static_times)
 
         dyn = RowBuffer(DYN_NCOL, int(traj.duration * self.rate * 1.3) + 100)
@@ -245,7 +253,7 @@ class Collector:
 
         print(f"  [{spec.name}] 运动段样本 {dyn.n}  静止样本 {raw.n}  静止段 {len(stats)}")
         return {"dyn": dyn.array(), "raw": raw.array(),
-                "statics": np.asarray(stats, dtype=float)}
+                "statics": np.asarray(stats, dtype=float).reshape(-1, STA_NCOL)}
 
     def _collision_check(self, traj: FourierTrajectory) -> None:
         n = int(self.cfg["collision_samples"])
@@ -286,7 +294,7 @@ class Collector:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="dyid_collect",
-        description="lite_dyid 主流程：确认 CSP → 小幅验证 → 双臂 300 s 采集 → 解算",
+        description="lite_dyid 主流程：确认 CSP → 小幅验证 → 混合运动采集 → 解算",
     )
     p.add_argument("--output-dir", default=None, help="结果目录（默认 ~/.ros/lite_dyid/runs）")
     p.add_argument("--source", default=None, help="桥的数据源名（默认 dyid，需已授权）")
@@ -299,9 +307,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="求解前的零相位低通截止频率 Hz（默认 0.2，0=不滤）")
     p.add_argument("--workers", type=int, default=None,
                    help="辨识并行进程数（默认 1=串行；>1 会 fork，ROS 节点内有风险）")
-    p.add_argument("--accel", default=None, choices=["ref", "meas"])
-    p.add_argument("--with-inertia", action="store_true", default=None,
-                   help="额外辨识惯性项（模型 C/D）；默认只做静态+摩擦")
+    p.add_argument("--accel", default=None, choices=["fourier", "ref", "meas"])
+    p.add_argument("--with-inertia", action="store_true", default=None, help="默认辨识对角惯量")
+    p.add_argument("--without-inertia", dest="with_inertia", action="store_false", default=None,
+                   help="使用旧静态摩擦模型")
     p.add_argument("--small-delta", type=float, default=None, help="小幅验证单关节幅度 rad")
     p.add_argument("--skip-small-check", action="store_true", help="跳过小幅验证（不推荐）")
     p.add_argument("--small-check-only", action="store_true",
@@ -434,15 +443,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ok = True
             return 0
 
-        # ---- 采集训练轨迹（默认仅一条双臂同步 300 s 交付轨迹）----
+        # 在首次起步前选点，各段仍用实际进入姿态重新生成和校核。
         home = start_pose
+        schedule = {}
+        if wanted == MIXED_TRAINING:
+            planned = [FourierTrajectory(s, home, model.limit_array(), speed_cap=float(cfg["speed_cap"]))
+                       for s in train_specs]
+            schedule = static_schedule(model, planned)
+            print("静态采样时刻 (s)", schedule)
         statics_all: List[np.ndarray] = []
         first = True
         for spec in train_specs:
             entry = np.asarray(list(client.pose_dict().values()), dtype=float)
             traj = FourierTrajectory(spec, entry, model.limit_array(),
                                      speed_cap=float(cfg["speed_cap"]))
-            res = collector.collect_trajectory(traj, home)
+            res = collector.collect_trajectory(traj, home, schedule.get(spec.name))
             if first:
                 save_csv(out_dir / "dynamics.csv", dynamics_header(), res["dyn"],
                          traj_name=spec.name)
@@ -468,38 +483,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         # ---- 自动解算 ----
         print("\n" + "=" * 72)
-        print("自动解算：重力（质心/质量）→ 冻结 → 摩擦 c1±/c2")
-        print("=" * 72)
-        from .dataset import read_table
-        from .identify import identify_fast, save_params, _summary
-        statics_tbl = read_table(out_dir / "statics.csv")
-        lpf = float(cfg["lpf_hz"]); nw = int(cfg["workers"])
-        print(f"  求解前零相位低通 {lpf} Hz（0=不滤）；并行 {nw} 进程；"
-              f"加速度={cfg['accel']}")
-        grav, fric, fit, _tr = identify_fast(
-            model, urdf, statics_tbl, out_dir / "dynamics.csv",
-            lpf_hz=lpf, workers=nw, ridge=float(cfg["ridge"]), accel=str(cfg["accel"]),
-            with_inertia=bool(cfg["with_inertia"]))
-        save_params(out_dir / "params.json", grav, fric,
-                    meta={"run_dir": str(out_dir), "ridge": float(cfg["ridge"]),
-                          "lpf_hz": lpf, "workers": nw, "accel": str(cfg["accel"]),
-                          "fast": True,
-                          "rate_hz": float(cfg["publish_rate_hz"]),
-                          "trajectories": [s.name for s in train_specs]},
-                    urdf_text=urdf,
-                    model_kind=grav.model_kind,
-                    fit=fit,
-                    # ⚠️ 只有 `--with-inertia` 的 fit 才含 pi_I/pi_ID/rank_I。
-                    #    默认「静态+摩擦」没有这些键 —— 无条件取键会在**采集完成之后**
-                    #    崩掉（KeyError: 'pi_I'），连 params.json 都写不出来。
-                    extra=None if (fit is None or "pi_I" not in fit) else {
-                        "inertia": {"pi_I": np.asarray(fit["pi_I"]).tolist(),
-                                    "pi_ID": np.asarray(fit["pi_ID"]).tolist(),
-                                    "rank_I": int(fit["rank_I"]),
-                                    "n_train": int(fit["n_train"])}})
+        from .identify import solve_and_save, _summary
+        lpf = float(cfg["lpf_hz"])
+        grav, fric, fit = solve_and_save(
+            model, [out_dir], out_dir / "params.json", lpf_hz=lpf, workers=int(cfg["workers"]),
+            ridge=float(cfg["ridge"]), accel=str(cfg["accel"]), with_inertia=bool(cfg["with_inertia"]))
         print(_summary(grav, fric))
         from . import report
-        report.plot_training(out_dir, model, grav, fric)
+        report.plot_training(out_dir, model, grav, fric, statics_data=fit.get("statics"))
         print(f"\n训练集拟合残差 RMS = {grav.fit_rms:.4f} N·m（重力，低通 {lpf} Hz）")
 
         ok = True
