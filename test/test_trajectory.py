@@ -20,7 +20,7 @@ REF_POSE = np.array([
 
 def _spec():
     specs = load_specs(config_path("trajectories.yaml"))
-    assert list(specs) == [TRAJECTORY_NAME]
+    assert list(specs) == [TRAJECTORY_NAME, "dyid_train_left", "dyid_train_right"]
     return specs[TRAJECTORY_NAME]
 
 
@@ -30,7 +30,7 @@ def _trajectory(entry=REF_POSE):
                              v_cap=np.asarray(velocity_caps()))
 
 
-def test_default_is_single_300_second_bimanual_train_trajectory():
+def test_mixed_training_starts_with_300_second_bimanual_trajectory():
     spec = _spec()
     assert spec.role == "train"
     assert spec.duration_sec == pytest.approx(300.0)
@@ -98,3 +98,18 @@ def test_generator_and_checked_in_config_describe_same_trajectory():
     assert generated["duration_sec"] == spec.duration_sec
     assert generated["frequency_hz"] == spec.frequency_hz
     assert generated["amplitudes"] == pytest.approx(spec.amplitudes.tolist())
+
+
+def test_mixed_training_uses_independent_single_arm_excitation():
+    specs = load_specs(config_path("trajectories.yaml"))
+    for i, generated in enumerate(build_specs()["trajectories"][1:]):
+        spec = specs[generated["name"]]
+        assert spec.frequency_hz == pytest.approx(0.035)
+        assert np.allclose(spec.phases, generated["phases"])
+        assert np.allclose(spec.amplitudes, generated["amplitudes"])
+        assert len(spec.joint_static_times()) == 20
+        traj = FourierTrajectory(spec, REF_POSE, limits_array())
+        check = traj.check()
+        assert check.ok, check.problems
+        assert np.all(check.v_peak.reshape(2, 7)[1-i] == 0)
+        assert np.all(check.v_peak.reshape(2, 7)[i] > 0)
